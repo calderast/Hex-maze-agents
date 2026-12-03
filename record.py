@@ -67,7 +67,7 @@ def main():
             dist, _, state = agent(torch.as_tensor(obs), torch.as_tensor(mask), state)
             # labels describe the state the agent is in AFTER this step, matching h
             obs, mask, r, done, info = env.step(dist.sample().numpy())
-            state = agent.end_trials(state, torch.as_tensor(obs), info["trial_end"])
+            state = agent.update_trial_memory(state, torch.as_tensor(obs), info["trial_end"])
             trials += [dict(session=i, **t) for i, t in info["trial_end"] if not finished[i]]
             n_stuck += sum(1 for i in info["stuck"] if not finished[i])
             live = ~finished & ~done  # sessions that just ended were reset; skip that step
