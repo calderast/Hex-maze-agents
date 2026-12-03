@@ -99,7 +99,7 @@ def tradeoff_plot(trials, out, settled_after=15):
     # How many more steps the better port is than the other one
     settled["extra"] = port_dists[np.arange(len(settled)), best_port] - port_dists[np.arange(len(settled)), other_port]
     settled["chose_best"] = settled["end_port"] == settled["best_available"]
-    port_probs = np.array([settled[["pA", "pB", "pC"]].values[i] for i in range(len(settled))])  # (n_trials, 3)
+    port_probs = settled[["pA", "pB", "pC"]].values  # (n_trials, 3)
     # Which probabilities were on offer, e.g. "0.9 vs 0.5"; one curve per pair
     settled["pair"] = [f"{port_probs[i, b]:.1f} vs {port_probs[i, o]:.1f}" for i, (b, o) in enumerate(zip(best_port, other_port))]
     fig, ax = plt.subplots(figsize=(6, 4))

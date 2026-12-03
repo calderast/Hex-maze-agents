@@ -23,6 +23,7 @@ row-aligned: row k of each is the same step. Also saves one row per trial
 """
 
 import argparse
+import random
 from pathlib import Path
 
 import numpy as np
@@ -42,7 +43,12 @@ def main():
     parser.add_argument("--kind", default=None, help="'prob' or 'barrier' to record only one session type")
     parser.add_argument("--untrained", action="store_true",
                    help="record a freshly initialized agent instead (the probe baseline)")
+    parser.add_argument("--seed", type=int, default=0,
+                        help="seed for sessions, rewards, actions and the untrained weights")
     args = parser.parse_args()
+    # Same seed -> same recording. Python's random picks sessions and draws rewards;
+    # torch samples actions (and sets the weights of an --untrained agent).
+    random.seed(args.seed); torch.manual_seed(args.seed)
 
     checkpoint = torch.load(Path(args.run) / "agent.pt", map_location="cpu")
     train_args = checkpoint["args"]  # the settings the agent was trained with
@@ -52,7 +58,8 @@ def main():
     agent.eval()
     # (--untrained keeps the random initial weights: same architecture, no learning)
 
-    # Always records the full task (stage 3), on held-out mazes by default
+    # Always records the full task (stage 3), on held-out mazes by default. The sampler
+    # gets the TRAINING seed, because that seed sets the train/test maze split.
     sampler = SessionSampler(args.db, SessionConfig(p_barrier_session=train_args["p_barrier"]), seed=train_args["seed"])
     n_sessions = args.sessions
     env = HexMazeVecEnv(sampler, n_envs=n_sessions, split=args.split,

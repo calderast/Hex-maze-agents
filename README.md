@@ -10,6 +10,7 @@ The agent gets the same deal. It's a recurrent neural network trained with reinf
 
 ```bash
 pip install -r requirements.txt          # includes the hexmaze package
+# Intel Mac: pip has no recent torch for x86_64, so first: conda install -c conda-forge pytorch
 git clone https://github.com/calderast/Hex-maze   # for the maze databases
 DB=path/to/Hex-maze/Barrier_Sequence_Databases/barrier_sequence_database.pkl
 TDB=path/to/Hex-maze/Maze_Databases/training_maze_database.pkl
