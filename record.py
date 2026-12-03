@@ -15,7 +15,10 @@ hidden state plus everything you might want to probe for:
     reward, at_trial_start
 
 N = total recorded steps across all sessions. h.npy, c.npy, z.npy and steps.csv are
-row-aligned: row k of each is the same step. Also saves one row per trial
+row-aligned: row k of each is the same step. Each row is one moment: the agent is on
+`hex`, has just read that step's observation (which includes `reward`, received on
+arriving there), and is about to choose its move. Its labels describe that moment, and
+h, c, z are the states right after reading the observation, before the move. Also saves one row per trial
 (trials.csv) for behavior plots.
 
     python record.py --run runs/agent --db .../barrier_sequence_database.pkl --sessions 200
@@ -69,6 +72,7 @@ def main():
     state = agent.initial_state(n_sessions)              # h, c: (n_sessions, 128), z: (n_sessions, 64)
     finished = np.zeros(n_sessions, dtype=bool)          # slot has finished its first session
     since_change = np.zeros(n_sessions, dtype=np.int64)  # steps since the last block change
+    prev_block = env.block.copy()                        # (n_sessions,), to detect block changes
     # rows: one dict per recorded step (-> steps.csv). h/c/z_steps: one (n_live, dim)
     # array per env step, stacked at the end into (N, dim).
     rows, h_steps, c_steps, z_steps, trials = [], [], [], [], []
@@ -76,16 +80,10 @@ def main():
 
     with torch.no_grad():
         while not finished.all():
-            block_before = env.block.copy()  # (n_sessions,), to detect block changes
-            dist, _, state = agent(torch.as_tensor(obs), torch.as_tensor(mask), state)
-            # labels describe the state the agent is in AFTER this step, matching h
-            obs, mask, reward, done, info = env.step(dist.sample().numpy())
-            state = agent.update_trial_memory(state, torch.as_tensor(obs), info["trial_end"])
-            trials += [dict(session=i, **t) for i, t in info["trial_end"] if not finished[i]]
-            n_stuck += sum(1 for i in info["stuck"] if not finished[i])
-            live = ~finished & ~done  # (n_sessions,) bool; sessions that just ended were reset, skip that step
-            since_change = np.where(env.block != block_before, 0, since_change + 1)
-            # Labels for each live session at this step
+            live = ~finished  # (n_sessions,) bool: slots still in their first session
+            since_change = np.where(env.block != prev_block, 0, since_change + 1)
+            prev_block = env.block.copy()
+            # Labels: where the agent is now, before this step's move (matches obs)
             for i in np.where(live)[0]:
                 maze = env.maze(i)
                 rows.append(dict(
@@ -97,11 +95,17 @@ def main():
                     distA=int(maze.port_dist[0, env.current_hex[i]]), distB=int(maze.port_dist[1, env.current_hex[i]]),
                     distC=int(maze.port_dist[2, env.current_hex[i]]),
                     steps_since_block_change=int(since_change[i]),
-                    reward=float(reward[i]), at_trial_start=float(env.at_trial_start[i]),
+                    reward=float(env.prev_reward[i]), at_trial_start=float(env.at_trial_start[i]),
                 ))
-            # Hidden states of the live sessions, in the same order as the rows above
+            # Read obs; record the states right after reading it, in the same order as the rows
+            dist, _, state = agent(torch.as_tensor(obs), torch.as_tensor(mask), state)
             h_steps.append(state[0].numpy()[live]); c_steps.append(state[1].numpy()[live])  # (n_live, 128) each
             z_steps.append(state[2].numpy()[live])                                          # (n_live, 64)
+            # Move
+            obs, mask, _, done, info = env.step(dist.sample().numpy())
+            state = agent.update_trial_memory(state, torch.as_tensor(obs), info["trial_end"])
+            trials += [dict(session=i, **t) for i, t in info["trial_end"] if not finished[i]]
+            n_stuck += sum(1 for i in info["stuck"] if not finished[i])
             finished |= done
 
     out_dir = Path(args.run) / f"recording_{args.split}{'_untrained' if args.untrained else ''}"

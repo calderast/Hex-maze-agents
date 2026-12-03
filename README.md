@@ -132,11 +132,11 @@ Linear probes on the step-level LSTM state, 5-fold CV grouped by session, vs. th
 
 | Target | Trained | Untrained |
 |---|---|---|
-| Which port is best (balanced acc, chance 0.33) | 0.83 | 0.52 |
-| p(A) (R²) | 0.62 | −0.10 |
-| Distance to port A (R²) | 0.82 | 0.77 |
-| Block changed < 5 trials ago (balanced acc) | 0.54 | 0.53 |
-| Barrier vs probability session (balanced acc) | 0.53 | 0.53 |
+| Which port is best (balanced acc, chance 0.33) | 0.84 | 0.60 |
+| p(A) (R²) | 0.64 | −0.03 |
+| Distance to port A (R²) | 0.82 | 0.78 |
+| Block changed < 5 trials ago (balanced acc) | 0.54 | 0.54 |
+| Barrier vs probability session (balanced acc) | 0.56 | 0.46 |
 
 - **Port values are learned from reward alone.**
 - **Distance to a port is not evidence of a learned map:** an untrained network decodes it almost as well, because it mostly follows from which hex you're on.
