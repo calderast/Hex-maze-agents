@@ -1,0 +1,7 @@
+torch
+numpy
+pandas
+networkx
+scikit-learn
+matplotlib
+hexmaze @ git+https://github.com/calderast/Hex-maze@e0b73ed

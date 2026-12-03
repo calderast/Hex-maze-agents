@@ -1,0 +1,22 @@
+{
+  "db": "/home/claude/ext/Hex-maze/Barrier_Sequence_Databases/barrier_sequence_database.pkl",
+  "training_db": "/home/claude/ext/Hex-maze/Maze_Databases/training_maze_database.pkl",
+  "name": "agent",
+  "steps": 25000000.0,
+  "n_envs": 32,
+  "rollout": 160,
+  "hidden": 128,
+  "trial_hidden": 64,
+  "lr": 0.0007,
+  "gamma": 0.9,
+  "gae_lambda": 0.95,
+  "ent_start": 0.05,
+  "ent_end": 0.005,
+  "vf_coef": 0.5,
+  "aux_coef": 0.0,
+  "p_barrier": 0.5,
+  "log_every": 100,
+  "eval_every": 500,
+  "seed": 0,
+  "device": "cpu"
+}
