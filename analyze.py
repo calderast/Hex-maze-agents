@@ -3,7 +3,10 @@ analyze.py
 
 Behavior + probing for a recorded agent (run record.py first).
 
-    python analyze.py --run runs/lstm_both [--baseline runs/lstm_both/untrained]
+    python analyze.py --run runs/agent
+
+If runs/<name>/recording_test_untrained exists (record.py --untrained), the probes are
+also run on it as the baseline.
 
 Makes, in runs/<name>/figures/:
   behavior.png  - path length around a barrier move, and P(choose better port)
@@ -33,7 +36,8 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 
-def load(rec_dir):
+def load_recording(rec_dir):
+    """h (N, 128), steps (N rows, one per step), trials (one row per trial), from record.py."""
     rec_dir = Path(rec_dir)
     return np.load(rec_dir / "h.npy"), pd.read_csv(rec_dir / "steps.csv"), pd.read_csv(rec_dir / "trials.csv")
 
@@ -44,32 +48,39 @@ def behavior_plot(trials, out, before=5, after=25):
       left:  path length / optimal around a barrier move (barrier-shift sessions)
       right: P(choose better available port) around a probability change (prob-shift sessions)
     """
-    t = trials.copy()
-    t["path_ratio"] = t["steps"] / t["optimal_steps"]
+    all_trials = trials.copy()
+    all_trials["path_ratio"] = all_trials["steps"] / all_trials["optimal_steps"]
+    # For every block change (blocks 1 and 2 of each session), cut out the trials around
+    # it and number them relative to the change: rel = 0 is the first trial of the new block
     windows = []
-    for (s, b), g in t[t["block"] > 0].groupby(["session", "block"]):
-        change = g["trial"].min()
-        w = t[(t["session"] == s) & (t["trial"] >= change - before) & (t["trial"] < change + after)].copy()
-        w["rel"] = w["trial"] - change
-        windows.append(w)
-    w = pd.concat(windows)
+    for (session, block), block_trials in all_trials[all_trials["block"] > 0].groupby(["session", "block"]):
+        change_trial = block_trials["trial"].min()
+        in_window = ((all_trials["session"] == session) & (all_trials["trial"] >= change_trial - before)
+                     & (all_trials["trial"] < change_trial + after))
+        window = all_trials[in_window].copy()
+        window["rel"] = window["trial"] - change_trial
+        windows.append(window)
+    aligned = pd.concat(windows)  # all windows stacked; average over them by "rel"
+
 
     fig, axes = plt.subplots(1, 2, figsize=(11, 4))
-    bar = w[w["kind"] == "barrier"].groupby("rel")["path_ratio"].mean()
-    axes[0].plot(bar.index, bar.values, "o-", ms=3)
+    # Series indexed by rel: mean path ratio in barrier-shift sessions
+    barrier_paths = aligned[aligned["kind"] == "barrier"].groupby("rel")["path_ratio"].mean()
+    axes[0].plot(barrier_paths.index, barrier_paths.values, "o-", ms=3)
     axes[0].axhline(1.0, ls="--", c="gray", lw=0.8)
     axes[0].set(title="Barrier shift: path length", xlabel="trials relative to barrier move",
                 ylabel="path length / optimal")
-    pr = w[w["kind"] == "prob"].dropna(subset=["best_available"])
-    pr = (pr["end_port"] == pr["best_available"]).groupby(pr["rel"]).mean()
-    axes[1].plot(pr.index, pr.values, "o-", ms=3)
+    # Series indexed by rel: P(chose better port) in prob-shift sessions (ties excluded)
+    prob_trials = aligned[aligned["kind"] == "prob"].dropna(subset=["best_available"])
+    prob_choice = (prob_trials["end_port"] == prob_trials["best_available"]).groupby(prob_trials["rel"]).mean()
+    axes[1].plot(prob_choice.index, prob_choice.values, "o-", ms=3)
     axes[1].axhline(0.5, ls="--", c="gray", lw=0.8)
     axes[1].set(title="Probability shift: port choice", xlabel="trials relative to probability change",
                 ylabel="P(choose better available port)")
-    for a in axes:
-        a.axvline(-0.5, color="k", lw=0.8, ls=":")
+    for ax in axes:  # dotted line at the block change
+        ax.axvline(-0.5, color="k", lw=0.8, ls=":")
     fig.tight_layout(); fig.savefig(out, dpi=150); plt.close(fig)
-    return bar, pr
+    return barrier_paths, prob_choice
 
 
 def tradeoff_plot(trials, out, settled_after=15):
@@ -80,26 +91,28 @@ def tradeoff_plot(trials, out, settled_after=15):
     least `settled_after` trials into a block, so the agent has had time to learn the
     current probabilities.
     """
-    t = trials.dropna(subset=["best_available"]).copy()
-    t = t[t["trial_in_block"] >= settled_after]
-    d = t[["dA", "dB", "dC"]].values
-    best = t["best_available"].astype(int).values
-    other = 3 - t["start_port"].values - best          # ports are 0, 1, 2
-    t["extra"] = d[np.arange(len(t)), best] - d[np.arange(len(t)), other]
-    t["chose_best"] = t["end_port"] == t["best_available"]
-    p = np.array([t[["pA", "pB", "pC"]].values[i] for i in range(len(t))])
-    t["pair"] = [f"{p[i, b]:.1f} vs {p[i, o]:.1f}" for i, (b, o) in enumerate(zip(best, other))]
+    settled = trials.dropna(subset=["best_available"]).copy()  # ties have no better port
+    settled = settled[settled["trial_in_block"] >= settled_after]
+    port_dists = settled[["dA", "dB", "dC"]].values           # (n_trials, 3), from the start port
+    best_port = settled["best_available"].astype(int).values  # (n_trials,)
+    other_port = 3 - settled["start_port"].values - best_port  # (n_trials,); ports are 0+1+2 = 3
+    # How many more steps the better port is than the other one
+    settled["extra"] = port_dists[np.arange(len(settled)), best_port] - port_dists[np.arange(len(settled)), other_port]
+    settled["chose_best"] = settled["end_port"] == settled["best_available"]
+    port_probs = np.array([settled[["pA", "pB", "pC"]].values[i] for i in range(len(settled))])  # (n_trials, 3)
+    # Which probabilities were on offer, e.g. "0.9 vs 0.5"; one curve per pair
+    settled["pair"] = [f"{port_probs[i, b]:.1f} vs {port_probs[i, o]:.1f}" for i, (b, o) in enumerate(zip(best_port, other_port))]
     fig, ax = plt.subplots(figsize=(6, 4))
-    for pair, g in t.groupby("pair"):
-        r = g.groupby("extra")["chose_best"].agg(["mean", "size"])
-        r = r[r["size"] >= 30]
-        ax.plot(r.index, r["mean"], "o-", label=pair)
+    for pair, pair_trials in settled.groupby("pair"):
+        by_extra = pair_trials.groupby("extra")["chose_best"].agg(["mean", "size"])
+        by_extra = by_extra[by_extra["size"] >= 30]  # drop points with too few trials
+        ax.plot(by_extra.index, by_extra["mean"], "o-", label=pair)
     ax.axhline(0.5, ls="--", c="gray", lw=0.8); ax.axvline(0, c="k", lw=0.8, ls=":")
     ax.set(xlabel="extra steps to the better port (negative = it's closer)",
            ylabel="P(choose better port)", title="Distance vs. reward probability", ylim=(0, 1))
     ax.legend(frameon=False, title="better vs. other")
     fig.tight_layout(); fig.savefig(out, dpi=150); plt.close(fig)
-    return t.groupby(["pair", "extra"])["chose_best"].agg(["mean", "size"])
+    return settled.groupby(["pair", "extra"])["chose_best"].agg(["mean", "size"])
 
 
 def probe_targets(steps):
@@ -121,68 +134,79 @@ def probe_targets(steps):
 
 
 def run_probes(h, steps, n_splits=5, max_rows=40_000, seed=0):
+    """
+    Linear probe of each target from h (N, 128). Returns {name: (mean, std, metric)}
+    over the cross-validation folds.
+    """
+    # Subsample steps to keep fitting fast
     rng = np.random.default_rng(seed)
-    idx = rng.choice(len(steps), size=min(max_rows, len(steps)), replace=False)
-    h, steps = h[idx], steps.iloc[idx].reset_index(drop=True)
+    sample_rows = rng.choice(len(steps), size=min(max_rows, len(steps)), replace=False)
+    h, steps = h[sample_rows], steps.iloc[sample_rows].reset_index(drop=True)  # (n, 128), n rows
+    # Folds split by session, so no session is in both the fit and the test set
     groups = steps["session"].values
     cv = GroupKFold(n_splits=n_splits)
     scores = {}
     for name, (y, kind) in probe_targets(steps).items():
+        # Standardize each unit, then a linear model: logistic for classes, ridge for numbers
         if kind == "clf":
             model = make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000, class_weight="balanced"))
-            s = cross_val_score(model, h, y, groups=groups, cv=cv, scoring="balanced_accuracy")
+            fold_scores = cross_val_score(model, h, y, groups=groups, cv=cv, scoring="balanced_accuracy")
         else:
             model = make_pipeline(StandardScaler(), Ridge(alpha=1.0))
-            s = cross_val_score(model, h, y, groups=groups, cv=cv, scoring="r2")
-        scores[name] = (s.mean(), s.std(), "balanced acc" if kind == "clf" else "R²")
+            fold_scores = cross_val_score(model, h, y, groups=groups, cv=cv, scoring="r2")
+        scores[name] = (fold_scores.mean(), fold_scores.std(), "balanced acc" if kind == "clf" else "R²")
     return scores
 
 
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--run", required=True)
-    p.add_argument("--split", default="test")
-    args = p.parse_args()
-    run = Path(args.run)
-    figs = run / "figures"; figs.mkdir(exist_ok=True)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--run", required=True)
+    parser.add_argument("--split", default="test")
+    args = parser.parse_args()
+    run_dir = Path(args.run)
+    fig_dir = run_dir / "figures"; fig_dir.mkdir(exist_ok=True)
 
-    h, steps, trials = load(run / f"recording_{args.split}")
-    bar, pr = behavior_plot(trials, figs / "behavior.png")
-    print(f"barrier shift, path/optimal: before {bar.loc[:-1].mean():.2f}, first trial after {bar.loc[0]:.2f}, "
-          f"trials 1-4 {bar.loc[1:4].mean():.2f}, trials 10+ {bar.loc[10:].mean():.2f}")
-    print(f"prob shift, P(better port): before {pr.loc[:-1].mean():.2f}, trials 0-2 {pr.loc[0:2].mean():.2f}, "
-          f"trials 15+ {pr.loc[15:].mean():.2f}")
-    if "dA" in trials:
-        print(tradeoff_plot(trials, figs / "tradeoff.png").round(2).to_string())
-    s = trials.dropna(subset=["best_available"])
+    h, steps, trials = load_recording(run_dir / f"recording_{args.split}")  # h: (N, 128)
+
+    # ---- Behavior ----
+    barrier_paths, prob_choice = behavior_plot(trials, fig_dir / "behavior.png")
+    print(f"barrier shift, path/optimal: before {barrier_paths.loc[:-1].mean():.2f}, first trial after {barrier_paths.loc[0]:.2f}, "
+          f"trials 1-4 {barrier_paths.loc[1:4].mean():.2f}, trials 10+ {barrier_paths.loc[10:].mean():.2f}")
+    print(f"prob shift, P(better port): before {prob_choice.loc[:-1].mean():.2f}, trials 0-2 {prob_choice.loc[0:2].mean():.2f}, "
+          f"trials 15+ {prob_choice.loc[15:].mean():.2f}")
+    if "dA" in trials:  # distance columns (older recordings lack them)
+        print(tradeoff_plot(trials, fig_dir / "tradeoff.png").round(2).to_string())
+    scored = trials.dropna(subset=["best_available"])
     print(f"overall: reward {trials['reward'].mean():.3f}, "
           f"path/optimal {(trials['steps'] / trials['optimal_steps']).mean():.2f}, P(better port) "
-          + str((s['end_port'] == s['best_available']).groupby(s['kind']).mean().round(2).to_dict()))
+          + str((scored['end_port'] == scored['best_available']).groupby(scored['kind']).mean().round(2).to_dict()))
 
+    # ---- Probes: trained agent, plus the untrained baseline if it was recorded ----
     results = {"trained": run_probes(h, steps)}
-    base_dir = run / f"recording_{args.split}_untrained"
-    if base_dir.exists():
-        hb, sb, _ = load(base_dir)
-        results["untrained"] = run_probes(hb, sb)
+    untrained_dir = run_dir / f"recording_{args.split}_untrained"
+    if untrained_dir.exists():
+        h_untrained, steps_untrained, _ = load_recording(untrained_dir)
+        results["untrained"] = run_probes(h_untrained, steps_untrained)
 
+    # Grouped bars: trained (blue) next to untrained (gray) for each probe target
     names = list(results["trained"])
     fig, ax = plt.subplots(figsize=(9, 4))
-    w = 0.38
-    for j, (label, res) in enumerate(results.items()):
-        ax.bar(np.arange(len(names)) + j * w, [res[n][0] for n in names], w,
-               yerr=[res[n][1] for n in names], label=label, color=["C0", "0.7"][j])
-    ax.set_xticks(np.arange(len(names)) + w / 2)
+    bar_width = 0.38
+    for j, (label, result) in enumerate(results.items()):
+        ax.bar(np.arange(len(names)) + j * bar_width, [result[n][0] for n in names], bar_width,
+               yerr=[result[n][1] for n in names], label=label, color=["C0", "0.7"][j])
+    ax.set_xticks(np.arange(len(names)) + bar_width / 2)
     ax.set_xticklabels([f"{n}\n({results['trained'][n][2]})" for n in names], fontsize=8)
     ax.set_ylabel("cross-validated score (grouped by session)")
     ax.set_title("What can a linear probe read out of the LSTM hidden state?")
     ax.legend(frameon=False)
-    fig.tight_layout(); fig.savefig(figs / "probes.png", dpi=150); plt.close(fig)
+    fig.tight_layout(); fig.savefig(fig_dir / "probes.png", dpi=150); plt.close(fig)
 
-    for label, res in results.items():
+    for label, result in results.items():
         print(f"\n{label}:")
-        for n, (m, s, metric) in res.items():
-            print(f"  {n:32s} {metric:12s} {m:.3f} ± {s:.3f}")
-    print(f"\nfigures in {figs}")
+        for name, (mean, std, metric) in result.items():
+            print(f"  {name:32s} {metric:12s} {mean:.3f} ± {std:.3f}")
+    print(f"\nfigures in {fig_dir}")
 
 
 if __name__ == "__main__":

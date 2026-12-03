@@ -4,19 +4,21 @@ record.py
 Run a trained agent through held-out sessions and save, for every step, its LSTM
 hidden state plus everything you might want to probe for:
 
-    h, c                     step-level LSTM hidden / cell state        (N, hidden)
-    z                        trial-level GRU state                      (N, trial_hidden)
+    h, c                     step-level LSTM hidden / cell state        (N, 128)
+    z                        trial-level GRU state                      (N, 64)
     hex                      hex id the agent is on
     session, kind            session index, "prob"/"barrier"
     block, trial, trial_in_block, start_port (0-2)
-    probs                    true reward probability of ports A/B/C     (N, 3)
-    dist_to_port             shortest-path distance to A/B/C           (N, 3)
+    pA, pB, pC               true reward probability of ports A/B/C
+    distA, distB, distC      shortest-path distance to A/B/C from the current hex
     steps_since_block_change
     reward, at_trial_start
 
-Also saves one row per trial (trials.csv) for behavior plots.
+N = total recorded steps across all sessions. h.npy, c.npy, z.npy and steps.csv are
+row-aligned: row k of each is the same step. Also saves one row per trial
+(trials.csv) for behavior plots.
 
-    python record.py --run runs/lstm_both --db .../barrier_sequence_database.pkl --sessions 200
+    python record.py --run runs/agent --db .../barrier_sequence_database.pkl --sessions 200
     python record.py ... --untrained     # same thing with random weights: the probe baseline
 """
 
@@ -32,70 +34,76 @@ from hexmaze_env import HEXES, HexMazeVecEnv, SessionConfig, SessionSampler
 
 
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--run", required=True)
-    p.add_argument("--db", required=True)
-    p.add_argument("--sessions", type=int, default=200)
-    p.add_argument("--split", default="test")
-    p.add_argument("--kind", default=None, help="'prob' or 'barrier' to record only one session type")
-    p.add_argument("--untrained", action="store_true",
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--run", required=True)
+    parser.add_argument("--db", required=True)
+    parser.add_argument("--sessions", type=int, default=200)
+    parser.add_argument("--split", default="test")
+    parser.add_argument("--kind", default=None, help="'prob' or 'barrier' to record only one session type")
+    parser.add_argument("--untrained", action="store_true",
                    help="record a freshly initialized agent instead (the probe baseline)")
-    args = p.parse_args()
+    args = parser.parse_args()
 
-    ckpt = torch.load(Path(args.run) / "agent.pt", map_location="cpu")
-    targs = ckpt["args"]
-    agent = MazeAgent(ckpt["obs_dim"], hidden=targs["hidden"], trial_hidden=targs["trial_hidden"])
+    checkpoint = torch.load(Path(args.run) / "agent.pt", map_location="cpu")
+    train_args = checkpoint["args"]  # the settings the agent was trained with
+    agent = MazeAgent(checkpoint["obs_dim"], hidden=train_args["hidden"], trial_hidden=train_args["trial_hidden"])
     if not args.untrained:
-        agent.load_state_dict(ckpt["model"])
+        agent.load_state_dict(checkpoint["model"])
     agent.eval()
+    # (--untrained keeps the random initial weights: same architecture, no learning)
 
     # Always records the full task (stage 3), on held-out mazes by default
-    sampler = SessionSampler(args.db, SessionConfig(p_barrier_session=targs["p_barrier"]), seed=targs["seed"])
-    n = args.sessions
-    env = HexMazeVecEnv(sampler, n_envs=n, split=args.split,
+    sampler = SessionSampler(args.db, SessionConfig(p_barrier_session=train_args["p_barrier"]), seed=train_args["seed"])
+    n_sessions = args.sessions
+    env = HexMazeVecEnv(sampler, n_envs=n_sessions, split=args.split,
                         kind=args.kind)
-    obs, mask = env.reset()
-    state = agent.initial_state(n)
-    finished = np.zeros(n, dtype=bool)
-    since_change = np.zeros(n, dtype=np.int64)
-    rows, hs, cs, zs, trials = [], [], [], [], []
+    # One env slot per session; only each slot's first session is recorded
+    obs, mask = env.reset()                              # (n_sessions, 63), (n_sessions, 6)
+    state = agent.initial_state(n_sessions)              # h, c: (n_sessions, 128), z: (n_sessions, 64)
+    finished = np.zeros(n_sessions, dtype=bool)          # slot has finished its first session
+    since_change = np.zeros(n_sessions, dtype=np.int64)  # steps since the last block change
+    # rows: one dict per recorded step (-> steps.csv). h/c/z_steps: one (n_live, dim)
+    # array per env step, stacked at the end into (N, dim).
+    rows, h_steps, c_steps, z_steps, trials = [], [], [], [], []
     n_stuck = 0  # sessions abandoned by the emergency limit (see hexmaze_env.STUCK_LIMIT)
 
     with torch.no_grad():
         while not finished.all():
-            block_before = env.block.copy()
+            block_before = env.block.copy()  # (n_sessions,), to detect block changes
             dist, _, state = agent(torch.as_tensor(obs), torch.as_tensor(mask), state)
             # labels describe the state the agent is in AFTER this step, matching h
-            obs, mask, r, done, info = env.step(dist.sample().numpy())
+            obs, mask, reward, done, info = env.step(dist.sample().numpy())
             state = agent.update_trial_memory(state, torch.as_tensor(obs), info["trial_end"])
             trials += [dict(session=i, **t) for i, t in info["trial_end"] if not finished[i]]
             n_stuck += sum(1 for i in info["stuck"] if not finished[i])
-            live = ~finished & ~done  # sessions that just ended were reset; skip that step
+            live = ~finished & ~done  # (n_sessions,) bool; sessions that just ended were reset, skip that step
             since_change = np.where(env.block != block_before, 0, since_change + 1)
+            # Labels for each live session at this step
             for i in np.where(live)[0]:
-                m = env.maze(i)
+                maze = env.maze(i)
                 rows.append(dict(
-                    session=i, kind=env.sessions[i].kind, hex=HEXES[env.cur[i]],
+                    session=i, kind=env.sessions[i].kind, hex=HEXES[env.current_hex[i]],
                     block=int(env.block[i]), trial=int(env.trial[i]),
                     trial_in_block=int(env.trial_in_block[i]),
                     start_port=int(env.trial_start_port[i]),
                     pA=env.probs(i)[0], pB=env.probs(i)[1], pC=env.probs(i)[2],
-                    distA=int(m.port_dist[0, env.cur[i]]), distB=int(m.port_dist[1, env.cur[i]]),
-                    distC=int(m.port_dist[2, env.cur[i]]),
+                    distA=int(maze.port_dist[0, env.current_hex[i]]), distB=int(maze.port_dist[1, env.current_hex[i]]),
+                    distC=int(maze.port_dist[2, env.current_hex[i]]),
                     steps_since_block_change=int(since_change[i]),
-                    reward=float(r[i]), at_trial_start=float(env.at_trial_start[i]),
+                    reward=float(reward[i]), at_trial_start=float(env.at_trial_start[i]),
                 ))
-            hs.append(state[0].numpy()[live]); cs.append(state[1].numpy()[live])
-            zs.append(state[2].numpy()[live])
+            # Hidden states of the live sessions, in the same order as the rows above
+            h_steps.append(state[0].numpy()[live]); c_steps.append(state[1].numpy()[live])  # (n_live, 128) each
+            z_steps.append(state[2].numpy()[live])                                          # (n_live, 64)
             finished |= done
 
-    out = Path(args.run) / f"recording_{args.split}{'_untrained' if args.untrained else ''}"
-    out.mkdir(exist_ok=True)
-    np.save(out / "h.npy", np.concatenate(hs)); np.save(out / "c.npy", np.concatenate(cs))
-    np.save(out / "z.npy", np.concatenate(zs))
-    pd.DataFrame(rows).to_csv(out / "steps.csv", index=False)
-    pd.DataFrame(trials).to_csv(out / "trials.csv", index=False)
-    print(f"saved {len(rows)} steps / {len(trials)} trials from {n} sessions to {out}"
+    out_dir = Path(args.run) / f"recording_{args.split}{'_untrained' if args.untrained else ''}"
+    out_dir.mkdir(exist_ok=True)
+    np.save(out_dir / "h.npy", np.concatenate(h_steps)); np.save(out_dir / "c.npy", np.concatenate(c_steps))  # (N, 128)
+    np.save(out_dir / "z.npy", np.concatenate(z_steps))                                                    # (N, 64)
+    pd.DataFrame(rows).to_csv(out_dir / "steps.csv", index=False)
+    pd.DataFrame(trials).to_csv(out_dir / "trials.csv", index=False)
+    print(f"saved {len(rows)} steps / {len(trials)} trials from {n_sessions} sessions to {out_dir}"
           f" ({n_stuck} sessions abandoned as stuck)")
 
 

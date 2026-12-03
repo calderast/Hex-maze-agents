@@ -4,4 +4,5 @@ pandas
 networkx
 scikit-learn
 matplotlib
-hexmaze @ git+https://github.com/calderast/Hex-maze@e0b73ed
+# the hexmaze package (published as hex-maze-neuro)
+hex-maze-neuro @ git+https://github.com/calderast/Hex-maze@e0b73ed
