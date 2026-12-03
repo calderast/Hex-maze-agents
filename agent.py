@@ -18,10 +18,6 @@ Two timescales of memory:
 Why two: a single step-level LSTM learned to navigate but stayed 50/50 between ports
 (see EXPERIMENTS.md). A reward has to survive ~20 navigation steps before the next
 choice, and gradient descent didn't find that solution.
-
-The auxiliary head predicts P(reward) at each port from the trial memory. It's trained
-only on outcomes the agent experiences (no privileged info), and doubles as a direct
-readout of the agent's port values.
 """
 
 import torch
@@ -37,7 +33,6 @@ class MazeAgent(nn.Module):
         self.trial_gru = nn.GRUCell(obs_dim, trial_hidden)
         self.policy = nn.Linear(hidden + trial_hidden, n_actions)
         self.value = nn.Linear(hidden + trial_hidden, 1)
-        self.reward_pred = nn.Linear(trial_hidden, 3)
         nn.init.orthogonal_(self.policy.weight, 0.01)
         nn.init.zeros_(self.policy.bias)
 
@@ -49,13 +44,11 @@ class MazeAgent(nn.Module):
         """
         obs: (B, obs_dim)  mask: (B, 6) bool of allowed actions  state: (h, c, z)
         Returns a masked action distribution, value (B,), and the new state.
-        Reward-prediction logits (B, 3) from this call are left in self.last_reward_logits.
         """
         h, c, z = state
         h, c = self.lstm(torch.cat([self.encoder(obs), z], -1), (h, c))
         feat = torch.cat([h, z], -1)
         logits = self.policy(feat).masked_fill(~mask, -1e9)
-        self.last_reward_logits = self.reward_pred(z)
         return Categorical(logits=logits), self.value(feat).squeeze(-1), (h, c, z)
 
     def end_trials(self, state, obs, trial_ends):

@@ -54,13 +54,11 @@ def summarize(trials):
     for name, ts in groups.items():
         if not ts:
             continue
-        done = [t for t in ts if t["end_port"] is not None]
         out[f"{name}/reward"] = float(np.mean([t["reward"] for t in ts]))
-        if done:
-            out[f"{name}/path_ratio"] = float(np.mean([t["steps"] / t["optimal_steps"] for t in done]))
-            scored = [t for t in done if t["best_available"] is not None]  # skip ties
-            if scored:
-                out[f"{name}/p_best"] = float(np.mean([t["end_port"] == t["best_available"] for t in scored]))
+        out[f"{name}/path_ratio"] = float(np.mean([t["steps"] / t["optimal_steps"] for t in ts]))
+        scored = [t for t in ts if t["best_available"] is not None]  # skip ties
+        if scored:
+            out[f"{name}/p_best"] = float(np.mean([t["end_port"] == t["best_available"] for t in scored]))
     return out
 
 
@@ -113,9 +111,6 @@ def main():
     p.add_argument("--ent_start", type=float, default=0.05)
     p.add_argument("--ent_end", type=float, default=0.005)
     p.add_argument("--vf_coef", type=float, default=0.5)
-    p.add_argument("--aux_coef", type=float, default=0.0,
-                   help="extension: weight of an auxiliary loss for predicting port rewards "
-                        "(off by default; 1.0 makes port values sharper, see README)")
     p.add_argument("--p_barrier", type=float, default=0.5, help="fraction of barrier-shift sessions")
     p.add_argument("--log_every", type=int, default=100, help="updates between logs")
     p.add_argument("--eval_every", type=int, default=500, help="updates between test evals")
@@ -152,7 +147,6 @@ def main():
             g["lr"] = args.lr * (1 - 0.9 * frac)
 
         logps, values, ents, rewards, dones = [], [], [], [], []
-        aux_logits, aux_targets = [], []
         state = tuple(s.detach() for s in state)
         for _ in range(args.rollout):
             o = torch.as_tensor(obs, device=dev)
@@ -163,12 +157,6 @@ def main():
             state = agent.end_trials(state, torch.as_tensor(obs, device=dev), info["trial_end"])
             recent_trials += [t for _, t in info["trial_end"]]
             n_stuck += len(info["stuck"])
-            # Auxiliary target: for each env whose trial just ended at a port, the
-            # prediction made on the step INTO that port (before seeing the outcome)
-            for i, t in info["trial_end"]:
-                if t["end_port"] is not None:
-                    aux_logits.append(agent.last_reward_logits[i, t["end_port"]])
-                    aux_targets.append(t["reward"])
 
             logps.append(dist.log_prob(a)); values.append(v); ents.append(dist.entropy())
             rewards.append(torch.as_tensor(r, device=dev))
@@ -194,12 +182,7 @@ def main():
         pg_loss = -(torch.stack(logps) * adv).mean()
         v_loss = (returns - values_t).pow(2).mean()
         ent = torch.stack(ents).mean()
-        if aux_logits:
-            aux_loss = torch.nn.functional.binary_cross_entropy_with_logits(
-                torch.stack(aux_logits), torch.tensor(aux_targets, device=dev))
-        else:
-            aux_loss = torch.zeros((), device=dev)
-        loss = pg_loss + args.vf_coef * v_loss - ent_coef * ent + args.aux_coef * aux_loss
+        loss = pg_loss + args.vf_coef * v_loss - ent_coef * ent
         opt.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(agent.parameters(), 0.5)
@@ -209,7 +192,7 @@ def main():
             steps = update * args.n_envs * args.rollout
             rec = {"update": update, "env_steps": steps, "sps": steps / (time.time() - t0),
                    "stage": stages[stage]["name"],
-                   "entropy": ent.item(), "v_loss": v_loss.item(), "aux_loss": aux_loss.item(), **summarize(recent_trials)}
+                   "entropy": ent.item(), "v_loss": v_loss.item(), **summarize(recent_trials)}
             rec["stuck"] = n_stuck  # sessions abandoned by the emergency limit (should stay 0)
             recent_trials, n_stuck = [], 0
             if update % args.eval_every == 0:

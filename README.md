@@ -29,11 +29,7 @@ python record.py --run runs/my_run --db $DB --sessions 25 --untrained   # untrai
 python analyze.py --run runs/my_run
 ```
 
-Trained agents are included, so you can skip step 1:
-- `runs/agent/`: **the main agent.** 25M steps.
-- `runs/agent_aux/`: the auxiliary-loss extension, trained under older settings (see below).
-
-Each also has the checkpoints from the end of curriculum stages 1 and 2.
+The trained agent is included, so you can skip step 1: `runs/agent/`, 25M steps. It also has the checkpoints from the end of curriculum stages 1 and 2.
 
 ## The task as an environment (`hexmaze_env.py`)
 
@@ -88,11 +84,10 @@ when a trial ends (port arrival):
   obs (63) at that moment → GRU (64) → updated z
 ```
 
-About 189k parameters. Two recurrent memories:
+About 199k parameters. Two recurrent memories:
 
 - **Trial memory:** a GRU that updates once per trial, when the agent arrives at a goal port. Its input is the agent's ordinary observation at that moment (current hex, reward, port-arrival flag, …), not a pre-digested summary. It has to learn what's worth remembering.
 - **Step memory:** an LSTM that updates every hex step. It sees the observation plus the trial memory.
-- There's also a reward-prediction head reading the trial memory. It's only trained in the extension (auxiliary loss); in the main agent it's unused.
 
 **Why two timescales.** A single LSTM learns to navigate but never learns port choice. A reward has to survive about 20 steps of navigation before the next choice, and gradient descent didn't find that solution (see `EXPERIMENTS.md`, runs 1–6).
 
@@ -147,20 +142,6 @@ Linear probes on the step-level LSTM state, 5-fold CV grouped by session, vs. th
 - **No clear "something changed" or session-type signal.**
 
 (The untrained baseline is only 25 sessions, because untrained agents wander so much. Treat it as rough.)
-
-## Extension: auxiliary loss (`runs/agent_aux`)
-
-Adding one training signal, predicting whether the port it's arriving at will pay (`--aux_coef 1`), made port values sharper in an earlier comparison. The loss is binary cross-entropy on the reward-prediction head, trained only on outcomes the agent experiences, so it uses no hidden information. It is extra structure, though: it tells the agent that tracking port payoffs is worth doing.
-
-**This comparison was run under older settings** (γ = 0.97, with trial timeouts), against a reward-only agent trained the same way:
-
-| (older settings) | reward only | + auxiliary loss |
-|---|---|---|
-| Reward per trial | 0.56 | 0.60 |
-| Better port (prob / barrier sessions) | 0.59 / 0.70 | 0.68 / 0.82 |
-| "Which port is best" probe | 0.73 | 0.82 |
-
-Navigation didn't depend on it. `runs/agent_aux` still runs with the current code, but it was trained under those older settings, so it isn't directly comparable to the main agent. Retraining it with the current settings would take one run.
 
 ## Next
 

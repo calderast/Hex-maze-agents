@@ -6,8 +6,6 @@ hidden state plus everything you might want to probe for:
 
     h, c                     step-level LSTM hidden / cell state        (N, hidden)
     z                        trial-level GRU state                      (N, trial_hidden)
-    predA/B/C                predicted P(reward) at each port. Only meaningful for agents
-                             trained with --aux_coef > 0; otherwise that head is untrained
     hex                      hex id the agent is on
     session, kind            session index, "prob"/"barrier"
     block, trial, trial_in_block, start_port (0-2)
@@ -70,7 +68,6 @@ def main():
             # labels describe the state the agent is in AFTER this step, matching h
             obs, mask, r, done, info = env.step(dist.sample().numpy())
             state = agent.end_trials(state, torch.as_tensor(obs), info["trial_end"])
-            port_pred = torch.sigmoid(agent.last_reward_logits).numpy()
             trials += [dict(session=i, **t) for i, t in info["trial_end"] if not finished[i]]
             n_stuck += sum(1 for i in info["stuck"] if not finished[i])
             live = ~finished & ~done  # sessions that just ended were reset; skip that step
@@ -87,7 +84,6 @@ def main():
                     distC=int(m.port_dist[2, env.cur[i]]),
                     steps_since_block_change=int(since_change[i]),
                     reward=float(r[i]), at_trial_start=float(env.at_trial_start[i]),
-                    predA=port_pred[i, 0], predB=port_pred[i, 1], predC=port_pred[i, 2],
                 ))
             hs.append(state[0].numpy()[live]); cs.append(state[1].numpy()[live])
             zs.append(state[2].numpy()[live])

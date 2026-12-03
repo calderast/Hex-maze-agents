@@ -55,12 +55,12 @@ def behavior_plot(trials, out, before=5, after=25):
     w = pd.concat(windows)
 
     fig, axes = plt.subplots(1, 2, figsize=(11, 4))
-    bar = w[w["kind"] == "barrier"].dropna(subset=["end_port"]).groupby("rel")["path_ratio"].mean()
+    bar = w[w["kind"] == "barrier"].groupby("rel")["path_ratio"].mean()
     axes[0].plot(bar.index, bar.values, "o-", ms=3)
     axes[0].axhline(1.0, ls="--", c="gray", lw=0.8)
     axes[0].set(title="Barrier shift: path length", xlabel="trials relative to barrier move",
                 ylabel="path length / optimal")
-    pr = w[w["kind"] == "prob"].dropna(subset=["end_port", "best_available"])
+    pr = w[w["kind"] == "prob"].dropna(subset=["best_available"])
     pr = (pr["end_port"] == pr["best_available"]).groupby(pr["rel"]).mean()
     axes[1].plot(pr.index, pr.values, "o-", ms=3)
     axes[1].axhline(0.5, ls="--", c="gray", lw=0.8)
@@ -80,7 +80,7 @@ def tradeoff_plot(trials, out, settled_after=15):
     least `settled_after` trials into a block, so the agent has had time to learn the
     current probabilities.
     """
-    t = trials.dropna(subset=["end_port", "best_available"]).copy()
+    t = trials.dropna(subset=["best_available"]).copy()
     t = t[t["trial_in_block"] >= settled_after]
     d = t[["dA", "dB", "dC"]].values
     best = t["best_available"].astype(int).values
@@ -154,9 +154,9 @@ def main():
           f"trials 15+ {pr.loc[15:].mean():.2f}")
     if "dA" in trials:
         print(tradeoff_plot(trials, figs / "tradeoff.png").round(2).to_string())
-    d = trials.dropna(subset=["end_port"]); s = d.dropna(subset=["best_available"])
+    s = trials.dropna(subset=["best_available"])
     print(f"overall: reward {trials['reward'].mean():.3f}, "
-          f"path/optimal {(d['steps'] / d['optimal_steps']).mean():.2f}, P(better port) "
+          f"path/optimal {(trials['steps'] / trials['optimal_steps']).mean():.2f}, P(better port) "
           + str((s['end_port'] == s['best_available']).groupby(s['kind']).mean().round(2).to_dict()))
 
     results = {"trained": run_probes(h, steps)}
