@@ -96,10 +96,12 @@ About 199k parameters. Two recurrent memories:
 
 ## Results (`runs/agent`, 200 sessions on held-out mazes)
 
-| | reward/trial | better port, prob / barrier sessions | path length / shortest path to the port reached |
-|---|---|---|---|
-| **agent** | **0.61** | **0.71 / 0.83** | **1.12** |
-| always picking the better port | ~0.70 | 1.0 / 1.0 | 1.0 |
+| | reward/trial | reward/100 steps | better port (settled), prob / barrier sessions | path length / shortest path to the port reached |
+|---|---|---|---|---|
+| **agent** | **0.62** | **3.42** | **0.83 / 0.87** | **1.12** |
+| always picking the better port | ~0.70 | | 1.0 / 1.0 | 1.0 |
+
+The agent is trained on discounted reward, so walking time counts: **reward per step** measures what it optimizes, while reward per trial ignores how long trials take. "Settled" = at least 15 trials into a block, after it has adapted to the current probabilities. `analyze.py` prints these and a few more (discounted reward per trial, port choice when both ports are equally far). From `record.py --seed 0`; an earlier unseeded recording gave 0.61 reward/trial, so differences of a few hundredths are sampling noise.
 
 ### Adapting to block changes
 
@@ -128,21 +130,74 @@ It trades distance against probability. For 0.9 vs 0.5, it switches over between
 
 ![probes](figures/probes.png)
 
-Linear probes on the step-level LSTM state, 5-fold CV grouped by session, vs. the same agent with random weights:
+Linear probes on the step-level LSTM state, 5-fold CV grouped by session, vs. two baselines: the same agent with random weights, and a one-hot of the current hex alone (what you get from just knowing where the agent is):
 
-| Target | Trained | Untrained |
-|---|---|---|
-| Which port is best (balanced acc, chance 0.33) | 0.84 | 0.60 |
-| p(A) (R²) | 0.64 | −0.03 |
-| Distance to port A (R²) | 0.82 | 0.78 |
-| Block changed < 5 trials ago (balanced acc) | 0.54 | 0.54 |
-| Barrier vs probability session (balanced acc) | 0.56 | 0.46 |
+| Target | Trained | Untrained | Hex only |
+|---|---|---|---|
+| Which port is best (balanced acc, chance 0.33) | 0.84 | 0.60 | 0.45 |
+| p(A) (R²) | 0.64 | −0.03 | 0.05 |
+| Distance to port A (R²) | 0.82 | 0.78 | 0.82 |
+| Block changed < 5 trials ago (balanced acc) | 0.54 | 0.54 | 0.50 |
+| Barrier vs probability session (balanced acc) | 0.56 | 0.46 | 0.53 |
 
 - **Port values are learned from reward alone.**
-- **Distance to a port is not evidence of a learned map:** an untrained network decodes it almost as well, because it mostly follows from which hex you're on.
+- **Distance to a port is not evidence of a learned map:** the hex alone decodes it exactly as well (0.82). Distance is mostly a function of where you are; the ~20% that barriers change from maze to maze is what a map would have to explain, and the probe doesn't capture it.
 - **No clear "something changed" or session-type signal.**
 
 (The untrained baseline is only 25 sessions, because untrained agents wander so much. Treat it as rough.)
+
+## Transformer variant (`transformer_agent.py`, `runs/transformer`)
+
+The same task, curriculum, objective (A2C, γ = 0.9, reward only) and inputs, with both recurrent memories replaced by a **causal transformer over the raw step history**. Each step's 63-number observation is one token. At every step the agent attends over the last 128 steps of the current session and reads its policy and value from the newest token. There is no trial-level memory and no special port token: to know what a port paid, it has to learn to look back at the step where it arrived there.
+
+```
+obs (63) per step → Linear (128) → 2 × [attention over the last 128 steps (4 heads) + MLP] → policy (6), value
+```
+
+- About 275k parameters. With the default 128-step window, one layer sees about 8 trials back and two layers about 16 (254 steps; trials average ~16 steps once it navigates well). `--window` sets it.
+- No position embeddings. Each head has a learned bias per age (steps back), initialized like ALiBi so heads start out at different time scales.
+- Attention never crosses sessions (the counterpart of zeroing the LSTM state).
+- Acting uses a key/value cache, one token per step, carried over from rollout to rollout like the LSTM state. The update recomputes the rollout's 160 tokens with gradients, attending to the cache as it was at the start of the rollout, so the policy being updated is exactly the one that acted. Gradients stop at the rollout boundary, and older tokens' cached keys/values were computed with earlier weights, both just like the LSTM's detached, carried-over state. `python transformer_agent.py` checks that both ways give identical outputs.
+- `runs/transformer` was trained with an earlier version that rebuilt the cache with the current weights before every rollout (exact, but too slow for long windows). Re-recording it with the current code reproduces every step and trial.
+
+```bash
+python train_transformer.py --db $DB --training_db $TDB --name my_transformer   # ~4k steps/s on CPU, 25M ≈ 1.7 h
+python record.py --run runs/my_transformer --db $DB --sessions 200               # h.npy = final-layer residual stream
+python analyze.py --run runs/my_transformer
+python attention.py --run runs/my_transformer --db $DB                           # where the heads look
+```
+
+**It learns the task.** It passed the curriculum faster than the LSTM agent (stage 1 at 2.0M steps vs 3.1M, stage 2 at 5.1M vs 6.1M). Held-out, 200 sessions:
+
+| | reward/trial | reward/100 steps | reward × 0.9^steps per trial | steps/trial (detours) | better port settled, prob / barrier | better port, same distance, 0.9 vs 0.5 | better port when 2–4 steps farther |
+|---|---|---|---|---|---|---|---|
+| LSTM + trial GRU (`runs/agent`) | 0.62 | 3.42 | 0.103 | 18.2 (2.1) | 0.83 / 0.87 | 0.87 | 0.78 |
+| transformer (`runs/transformer`) | 0.58 | **3.59** | **0.110** | **16.2 (0.6)** | 0.69 / 0.77 | 0.70 | 0.48 |
+
+Both on the same 200 held-out sessions (`record.py --seed 0`).
+
+**It forages better by the objective both agents were trained on.** Per trial it collects less, but its trials are 2 steps shorter, so it earns about 5% more reward per step and 7% more discounted reward. Of the 2 steps, 1.4 come from tighter navigation (0.6 detour steps per trial vs 2.1) and 0.6 from choosing nearer ports. It also recovers from a barrier move quickly (1.02× → 1.49× on the first trial after the move → 1.08× over the next 4 → 1.03×).
+
+**It weights distance more, and knows port values somewhat less well.** When the better port is 2–4 steps farther it goes there about half the time (LSTM 78%); at 6 steps farther it almost never does. When both ports are equally far, so only knowing the probabilities matters, it tells 0.9 from 0.1 nearly as well as the LSTM (0.93 vs 0.97) but 0.9 from 0.5 clearly worse (0.70 vs 0.87), matching its weaker port-value probes. The two may be linked: an agent that mostly takes the nearer port gets fewer comparisons between the two. After a probability change, better-port choice drops from about 0.70 to 0.41 (the LSTM drops just as far, to ~0.48 over the first 10 trials vs 0.46 here), then climbs back gradually, crossing chance around trial 9–10, to a lower plateau (0.69 settled vs 0.83). Its policy ended up much less random (entropy 0.07 at the end of training).
+
+**Attention reads past outcomes.** Two layer-0 heads put 44% and 42% of their attention on port-arrival tokens, the only steps that carry a reward outcome, against 6% by chance. One looks back about 15 steps (roughly the previous trial), the other about 43 (the last 2–3 trials). With random weights every head sits at chance. The flat LSTM never learned to carry a reward across ~20 navigation steps (`EXPERIMENTS.md`, runs 1–6); attention can look straight back at it.
+
+![attention](runs/transformer/figures/attention.png)
+
+**Context window.** The same agent trained with different windows (`--window`, same seed and settings; `runs/transformer_w*`). One layer sees `window` steps back, two layers about twice that. Trials average ~16 steps. Held-out, the same 200 sessions:
+
+| window | ≈ trials back (1 / 2 layers) | reward/100 steps | better port settled, prob / barrier | same distance, 0.9 vs 0.5 | best-port probe | stage 2 passed |
+|---|---|---|---|---|---|---|
+| 32 | 2 / 4 | 3.47 | 0.65 / 0.67 | 0.73 | 0.68 | 13.3M |
+| 128 | 8 / 16 | 3.60 | 0.73 / 0.77 | 0.79 | 0.81 | 5.1M |
+| 512 | 32 / 64 | 3.57 | 0.69 / 0.78 | 0.67 | 0.79 | 5.1M |
+| 1024 | 64 / 128 (whole session) | 3.58 | 0.68 / 0.77 | 0.71 | 0.79 | 6.1M |
+
+A couple of trials of history is enough to learn port choice, but slowly (stage 2 took 2.6× longer) and weakly, especially in barrier sessions, where the probabilities stay fixed all session and a longer memory should pay off. Beyond ~8 trials, more history doesn't help: 512 and 1024 match 128. Windows 128, 512 and 1024 all learned the same two port-outcome heads (layer 0, heads 1 and 2, 40–49% of attention on port arrivals vs ~6% by chance). The short one looks back ~14 steps (about one trial); the long one looks back ~42 steps at 128 and ~62 at 512 and 1024, so even with the whole session available it settles on the last ~4 trials. At window 32 there is one strong port-outcome head (48%, ~12 steps back). The window-128 rerun reproduces `runs/transformer` (3.60 vs 3.59 reward/100 steps, settled better port 0.73 / 0.77 vs 0.69 / 0.77; same two heads at the same ages). Differences of ~0.04 between windows 128–1024 are within what one seed can tell apart.
+
+**Probes** on the final-layer residual stream (same setup as above): best port 0.81 vs 0.36 untrained and 0.42 hex only, p(A) R² 0.55 vs −0.37 and 0.04, distance to A 0.86 vs 0.75 and 0.83, block changed 0.56 vs 0.50 and 0.50, session type 0.57 vs 0.52 and 0.52.
+
+Caveats: single seed, like everything here. A run with learning rate 1e-4 was stopped at 5M steps (still at chance in stage 2); lr 3e-4 is the one reported. The 128-step window means it can't remember more than about 16 trials back (two layers), so anything older than that has to be re-learned; the window sweep below suggests it doesn't need more.
 
 ## Next
 
@@ -150,4 +205,4 @@ Linear probes on the step-level LSTM state, 5-fold CV grouped by session, vs. th
 - **Where are port values stored?** Probe the trial memory `z` (saved as `z.npy`) as well as the step LSTM. Ablate the units that carry port value and check that choice drops to 50/50 while navigation survives.
 - **Where does the map live?** The barrier-shift recovery means the agent holds some layout memory. Probe the step LSTM for "is hex X blocked" on hexes it has and hasn't visited this session.
 - **Fit γ to the rats** and retrain with it, so the agent trades distance against probability the way they do.
-- A transformer over raw step history could replace the trial memory entirely and show, through its attention, which past moments it uses.
+- **Transformer:** which tokens do the port-outcome heads pick out (the arrival port? the reward bit?), and does ablating them drop port choice to chance while navigation survives? Is its gradual recovery after a probability change Rescorla-Wagner-like?

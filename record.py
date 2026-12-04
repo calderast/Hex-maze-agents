@@ -2,7 +2,9 @@
 record.py
 
 Run a trained agent through held-out sessions and save, for every step, its LSTM
-hidden state plus everything you might want to probe for:
+hidden state plus everything you might want to probe for. Works for both agents:
+for a transformer checkpoint (train_transformer.py), h.npy holds the final-layer
+residual stream at the newest token (N, d_model), and there is no c.npy or z.npy.
 
     h, c                     step-level LSTM hidden / cell state        (N, 128)
     z                        trial-level GRU state                      (N, 64)
@@ -34,6 +36,7 @@ import pandas as pd
 import torch
 
 from agent import MazeAgent
+from transformer_agent import TransformerAgent
 from hexmaze_env import HEXES, HexMazeVecEnv, SessionConfig, SessionSampler
 
 
@@ -55,7 +58,12 @@ def main():
 
     checkpoint = torch.load(Path(args.run) / "agent.pt", map_location="cpu")
     train_args = checkpoint["args"]  # the settings the agent was trained with
-    agent = MazeAgent(checkpoint["obs_dim"], hidden=train_args["hidden"], trial_hidden=train_args["trial_hidden"])
+    is_transformer = "window" in train_args
+    if is_transformer:
+        agent = TransformerAgent(checkpoint["obs_dim"], d_model=train_args["d_model"], n_layers=train_args["n_layers"],
+                                 n_heads=train_args["n_heads"], window=train_args["window"], d_mlp=train_args["d_mlp"])
+    else:
+        agent = MazeAgent(checkpoint["obs_dim"], hidden=train_args["hidden"], trial_hidden=train_args["trial_hidden"])
     if not args.untrained:
         agent.load_state_dict(checkpoint["model"])
     agent.eval()
@@ -69,7 +77,12 @@ def main():
                         kind=args.kind)
     # One env slot per session; only each slot's first session is recorded
     obs, mask = env.reset()                              # (n_sessions, 63), (n_sessions, 6)
-    state = agent.initial_state(n_sessions)              # h, c: (n_sessions, 128), z: (n_sessions, 64)
+    if is_transformer:
+        # Empty key/value cache (session id -1 = nothing to attend to) and a session id per slot
+        cache = agent.empty_cache(n_sessions)
+        sess = torch.zeros(n_sessions, dtype=torch.long)
+    else:
+        state = agent.initial_state(n_sessions)          # h, c: (n_sessions, 128), z: (n_sessions, 64)
     finished = np.zeros(n_sessions, dtype=bool)          # slot has finished its first session
     since_change = np.zeros(n_sessions, dtype=np.int64)  # steps since the last block change
     prev_block = env.block.copy()                        # (n_sessions,), to detect block changes
@@ -98,20 +111,28 @@ def main():
                     reward=float(env.prev_reward[i]), at_trial_start=float(env.at_trial_start[i]),
                 ))
             # Read obs; record the states right after reading it, in the same order as the rows
-            dist, _, state = agent(torch.as_tensor(obs), torch.as_tensor(mask), state)
-            h_steps.append(state[0].numpy()[live]); c_steps.append(state[1].numpy()[live])  # (n_live, 128) each
-            z_steps.append(state[2].numpy()[live])                                          # (n_live, 64)
+            if is_transformer:
+                dist, _, cache = agent.step(torch.as_tensor(obs), sess, torch.as_tensor(mask), cache)
+                h_steps.append(agent.last_features.numpy()[live])                          # (n_live, d_model)
+            else:
+                dist, _, state = agent(torch.as_tensor(obs), torch.as_tensor(mask), state)
+                h_steps.append(state[0].numpy()[live]); c_steps.append(state[1].numpy()[live])  # (n_live, 128) each
+                z_steps.append(state[2].numpy()[live])                                          # (n_live, 64)
             # Move
             obs, mask, _, done, info = env.step(dist.sample().numpy())
-            state = agent.update_trial_memory(state, torch.as_tensor(obs), info["trial_end"])
+            if is_transformer:
+                sess += torch.as_tensor(done)              # new session -> old tokens masked out
+            else:
+                state = agent.update_trial_memory(state, torch.as_tensor(obs), info["trial_end"])
             trials += [dict(session=i, **t) for i, t in info["trial_end"] if not finished[i]]
             n_stuck += sum(1 for i in info["stuck"] if not finished[i])
             finished |= done
 
     out_dir = Path(args.run) / f"recording_{args.split}{'_untrained' if args.untrained else ''}"
     out_dir.mkdir(exist_ok=True)
-    np.save(out_dir / "h.npy", np.concatenate(h_steps)); np.save(out_dir / "c.npy", np.concatenate(c_steps))  # (N, 128)
-    np.save(out_dir / "z.npy", np.concatenate(z_steps))                                                    # (N, 64)
+    np.save(out_dir / "h.npy", np.concatenate(h_steps))                                                    # (N, 128)
+    if not is_transformer:
+        np.save(out_dir / "c.npy", np.concatenate(c_steps)); np.save(out_dir / "z.npy", np.concatenate(z_steps))  # (N, 128), (N, 64)
     pd.DataFrame(rows).to_csv(out_dir / "steps.csv", index=False)
     pd.DataFrame(trials).to_csv(out_dir / "trials.csv", index=False)
     print(f"saved {len(rows)} steps / {len(trials)} trials from {n_sessions} sessions to {out_dir}"

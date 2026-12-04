@@ -8,6 +8,11 @@ Behavior + probing for a recorded agent (run record.py first).
 If runs/<name>/recording_test_untrained exists (record.py --untrained), the probes are
 also run on it as the baseline.
 
+Prints performance on the training objective (reward per step and discounted reward,
+since the agent is trained on discounted reward, not reward per trial), port choice on
+settled trials, and port choice when both ports are equally far (value knowledge
+without the distance trade-off).
+
 Makes, in runs/<name>/figures/:
   behavior.png  - path length around a barrier move, and P(choose better port)
                   around a probability change
@@ -17,12 +22,14 @@ Makes, in runs/<name>/figures/:
 Probe hygiene (so the numbers mean what they say):
   * Cross-validation is GROUPED BY SESSION: steps from one session are never in
     both train and test, so the probe can't just memorize neighboring timesteps.
-  * Every probe is also run on a baseline: the same recording made with an
-    UNTRAINED agent (record.py --untrained). A probe only counts as evidence of
-    learning to the extent the trained network beats that baseline.
+  * Every probe is also run on baselines: the same recording made with an UNTRAINED
+    agent (record.py --untrained), and a one-hot of the current hex alone ("hex only":
+    what you get from just knowing where the agent is). A probe only counts as evidence
+    of learning to the extent the trained network beats them.
 """
 
 import argparse
+import json
 from pathlib import Path
 
 import matplotlib
@@ -115,6 +122,38 @@ def tradeoff_plot(trials, out, settled_after=15):
     return settled.groupby(["pair", "extra"])["chose_best"].agg(["mean", "size"])
 
 
+def performance(trials, gamma, settled_after=15):
+    """
+    Numbers that separate how well the agent forages from how well it knows port values.
+    The training objective is discounted reward, so walking time counts: reward per step
+    and reward discounted by trial length measure that. Port choice is split out on
+    settled trials (>= settled_after into a block), and on trials where both ports are
+    equally far, where only knowing the probabilities matters.
+    """
+    out = {
+        "reward/trial": trials["reward"].mean(),
+        "reward/100 steps": 100 * trials["reward"].sum() / trials["steps"].sum(),
+        f"reward * {gamma}^steps per trial": (trials["reward"] * gamma ** trials["steps"]).mean(),
+        "steps/trial": trials["steps"].mean(),
+        "detour steps/trial": (trials["steps"] - trials["optimal_steps"]).mean(),
+    }
+    settled = trials[trials["trial_in_block"] >= settled_after].dropna(subset=["best_available"])
+    chose_best = (settled["end_port"] == settled["best_available"]).values
+    for kind in ("prob", "barrier"):
+        out[f"better port, {kind}, settled"] = chose_best[(settled["kind"] == kind).values].mean()
+    # Distances and probabilities of the better and the other available port
+    n = np.arange(len(settled))
+    best = settled["best_available"].astype(int).values
+    other = 3 - settled["start_port"].values - best                # ports are 0+1+2 = 3
+    dists, probs = settled[["dA", "dB", "dC"]].values, settled[["pA", "pB", "pC"]].values
+    extra = dists[n, best] - dists[n, other]                       # steps farther the better port is
+    for p_best, p_other in [(0.9, 0.5), (0.9, 0.1), (0.5, 0.1)]:
+        same = (extra == 0) & np.isclose(probs[n, best], p_best) & np.isclose(probs[n, other], p_other)
+        out[f"better port, same distance, {p_best} vs {p_other}"] = chose_best[same].mean()
+    out["better port, 2-4 steps farther"] = chose_best[(extra >= 2) & (extra <= 4)].mean()
+    return out
+
+
 def probe_targets(steps):
     """What we ask the hidden state about. Returns {name: (y, kind)}."""
     probs = steps[["pA", "pB", "pC"]].values
@@ -165,6 +204,8 @@ def main():
     args = parser.parse_args()
     run_dir = Path(args.run)
     fig_dir = run_dir / "figures"; fig_dir.mkdir(exist_ok=True)
+    config_path = run_dir / "config.json"
+    gamma = json.load(open(config_path))["gamma"] if config_path.exists() else 0.9
 
     h, steps, trials = load_recording(run_dir / f"recording_{args.split}")  # h: (N, 128)
 
@@ -180,25 +221,31 @@ def main():
     print(f"overall: reward {trials['reward'].mean():.3f}, "
           f"path/optimal {(trials['steps'] / trials['optimal_steps']).mean():.2f}, P(better port) "
           + str((scored['end_port'] == scored['best_available']).groupby(scored['kind']).mean().round(2).to_dict()))
+    print("\nperformance:")
+    for name, value in performance(trials, gamma).items():
+        print(f"  {name:40s} {value:.3f}")
 
-    # ---- Probes: trained agent, plus the untrained baseline if it was recorded ----
+    # ---- Probes: trained agent, the untrained baseline if it was recorded, and hex only ----
     results = {"trained": run_probes(h, steps)}
     untrained_dir = run_dir / f"recording_{args.split}_untrained"
     if untrained_dir.exists():
         h_untrained, steps_untrained, _ = load_recording(untrained_dir)
         results["untrained"] = run_probes(h_untrained, steps_untrained)
+    hex_onehot = pd.get_dummies(steps["hex"]).values.astype(np.float32)    # (N, 49)
+    results["hex only"] = run_probes(hex_onehot, steps)
 
-    # Grouped bars: trained (blue) next to untrained (gray) for each probe target
+    # Grouped bars for each probe target: trained (blue), untrained (gray), hex only (dark gray)
     names = list(results["trained"])
+    colors = {"trained": "C0", "untrained": "0.7", "hex only": "0.4"}
     fig, ax = plt.subplots(figsize=(9, 4))
-    bar_width = 0.38
+    bar_width = 0.8 / len(results)
     for j, (label, result) in enumerate(results.items()):
         ax.bar(np.arange(len(names)) + j * bar_width, [result[n][0] for n in names], bar_width,
-               yerr=[result[n][1] for n in names], label=label, color=["C0", "0.7"][j])
-    ax.set_xticks(np.arange(len(names)) + bar_width / 2)
+               yerr=[result[n][1] for n in names], label=label, color=colors[label])
+    ax.set_xticks(np.arange(len(names)) + bar_width * (len(results) - 1) / 2)
     ax.set_xticklabels([f"{n}\n({results['trained'][n][2]})" for n in names], fontsize=8)
     ax.set_ylabel("cross-validated score (grouped by session)")
-    ax.set_title("What can a linear probe read out of the LSTM hidden state?")
+    ax.set_title("What can a linear probe read out of the hidden state?")
     ax.legend(frameon=False)
     fig.tight_layout(); fig.savefig(fig_dir / "probes.png", dpi=150); plt.close(fig)
 
